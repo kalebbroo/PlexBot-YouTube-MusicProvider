@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Web;
 using Lavalink4NET;
 using Lavalink4NET.Rest.Entities.Tracks;
@@ -163,7 +164,8 @@ public class YouTubeMusicProvider(IAudioService audioService) : IMusicProvider
         string error = errorMessage.ToLowerInvariant();
         if (error.Contains("confirm your age") || error.Contains("age-restricted") || error.Contains("age restricted"))
             return $"YouTube requires age verification. See [Android VR sign-in]({OAuthSetupUrl}).";
-        if (error.Contains("403") || error.Contains("sig function") || error.Contains("cipher"))
+        if (Regex.IsMatch(error, @"\b(?:http(?:/\d(?:\.\d)?)?|status(?: code)?|response code)[:= ]+403\b") ||
+            error.Contains("sig function") || error.Contains("cipher") || error.Contains("scriptextraction"))
             return "YouTube rejected the stream or its signature. Check the per-client failures in the Lavalink logs.";
         if (error.Contains("sign in") || error.Contains("login"))
             return $"YouTube requested sign-in. See [Android VR sign-in]({OAuthSetupUrl}).";
