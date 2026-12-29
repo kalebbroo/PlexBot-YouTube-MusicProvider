@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Web;
 using Lavalink4NET;
 using Lavalink4NET.Rest.Entities.Tracks;
@@ -40,7 +41,7 @@ public class YouTubeMusicProvider(IAudioService audioService) : IMusicProvider
         using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(TimeSpan.FromSeconds(15));
 
-        Logs.Info($"[YouTube] Searching for: '{query}' with mode={TrackSearchMode.YouTube}");
+        Logs.Info($"[YouTube] Searching with mode={TrackSearchMode.YouTube}");
 
         TrackLoadResult searchResults = await audioService.Tracks.LoadTracksAsync(
             query, TrackSearchMode.YouTube, cancellationToken: cts.Token);
@@ -50,16 +51,10 @@ public class YouTubeMusicProvider(IAudioService audioService) : IMusicProvider
                   $"IsPlaylist={searchResults.IsPlaylist}, " +
                   $"TrackCount={searchResults.Tracks.Length}");
 
-        if (!searchResults.IsSuccess || searchResults.IsFailed)
-        {
-            Logs.Warning($"[YouTube] Search failed — IsFailed={searchResults.IsFailed}, " +
-                         $"Exception={searchResults.Exception}, Query='{query}'");
-        }
-
         if (IsLoadFailure(searchResults))
         {
             throw new PlayerException(
-                $"youtube-plugin search failed for '{query}'. Check that youtube-plugin is loaded on Lavalink " +
+                "youtube-plugin search failed. Check that youtube-plugin is loaded on Lavalink " +
                 $"(see the extension README). Lavalink: {DescribeLoadFailure(searchResults)}",
                 "Search", LookupFailedMessage);
         }
@@ -71,7 +66,7 @@ public class YouTubeMusicProvider(IAudioService audioService) : IMusicProvider
             results.Tracks.Add(CreateTrackFromLavalink(lt));
         }
 
-        Logs.Info($"[YouTube] Returning {results.Tracks.Count} tracks for query '{query}'");
+        Logs.Info($"[YouTube] Returning {results.Tracks.Count} tracks");
         return results;
     }
 
@@ -111,7 +106,7 @@ public class YouTubeMusicProvider(IAudioService audioService) : IMusicProvider
         if (IsLoadFailure(loadResult))
         {
             throw new PlayerException(
-                $"youtube-plugin could not load '{url}'. Check that youtube-plugin is loaded on Lavalink " +
+                "youtube-plugin could not load the URL. Check that youtube-plugin is loaded on Lavalink " +
                 $"(see the extension README). Lavalink: {DescribeLoadFailure(loadResult)}",
                 "Play", LookupFailedMessage);
         }
@@ -138,7 +133,7 @@ public class YouTubeMusicProvider(IAudioService audioService) : IMusicProvider
             return [CreateTrackFromLavalink(singleTrack, url)];
         }
 
-        Logs.Warning($"YouTube URL resolved but no playable content found: {url}");
+        Logs.Warning("YouTube URL resolved but no playable content found");
         return [];
     }
 
@@ -163,14 +158,20 @@ public class YouTubeMusicProvider(IAudioService audioService) : IMusicProvider
     /// Other failures get no explanation, so the bot only logs them.</summary>
     public string? DescribePlaybackFailure(Track track, string? errorMessage)
     {
-        if (string.IsNullOrEmpty(errorMessage) ||
-            !errorMessage.Contains("All clients failed", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrEmpty(errorMessage))
             return null;
 
-        return "YouTube could not play this track from the server. Some videos cannot play at all, such as removed, " +
-               "members-only or age-restricted ones. If many YouTube tracks fail, OAuth with a burner account can help: " +
-               "[How to set up YouTube with OAuth](" + OAuthSetupUrl + "). If OAuth is already set up, see " +
-               "[step 8](https://github.com/kalebbroo/PlexBot-YouTube-MusicProvider#8-if-it-stops-working).";
+        string error = errorMessage.ToLowerInvariant();
+        if (error.Contains("confirm your age") || error.Contains("age-restricted") || error.Contains("age restricted"))
+            return $"YouTube requires age verification. See [Android VR sign-in]({OAuthSetupUrl}).";
+        if (Regex.IsMatch(error, @"\b(?:http(?:/\d(?:\.\d)?)?|status(?: code)?|response code)[:= ]+403\b") ||
+            error.Contains("sig function") || error.Contains("cipher") || error.Contains("scriptextraction"))
+            return "YouTube rejected the stream or its signature. Check the per-client failures in the Lavalink logs.";
+        if (error.Contains("sign in") || error.Contains("login"))
+            return $"YouTube requested sign-in. See [Android VR sign-in]({OAuthSetupUrl}).";
+        return error.Contains("all clients failed") || error.Contains("video is unavailable")
+            ? "YouTube could not play this video. Check the per-client failures in the Lavalink logs."
+            : null;
     }
 
     /// <summary>Creates a normalized Track model from a Lavalink track</summary>
@@ -200,7 +201,7 @@ public class YouTubeMusicProvider(IAudioService audioService) : IMusicProvider
         result.IsFailed || (!result.HasMatches && result.Exception is not null);
 
     private static string DescribeLoadFailure(TrackLoadResult result) =>
-        result.Exception?.Message ?? "no error message from Lavalink";
+        result.Exception is { } error ? $"load failed ({error.Severity})" : "no error message from Lavalink";
 
     /// <summary>Starts the youtube-plugin check on a background thread so startup never waits on Lavalink.</summary>
     public static void StartPluginCheckInBackground() => _ = Task.Run(() => CheckPluginLoadedAsync());
@@ -237,9 +238,9 @@ public class YouTubeMusicProvider(IAudioService audioService) : IMusicProvider
                     if (response.IsSuccessStatusCode)
                     {
                         string json = await response.Content.ReadAsStringAsync();
-                        if (ListsPlugin(json, PluginName))
+                        if (TryGetPluginVersion(json, PluginName, out string version))
                         {
-                            Logs.Info($"[YouTube] {PluginName} is loaded on Lavalink");
+                            Logs.Info($"[YouTube] {PluginName} {version} is loaded on Lavalink");
                         }
                         else
                         {
@@ -273,8 +274,9 @@ public class YouTubeMusicProvider(IAudioService audioService) : IMusicProvider
     }
 
     /// <summary>True when Lavalink's /v4/info JSON lists a plugin with the given name.</summary>
-    private static bool ListsPlugin(string infoJson, string pluginName)
+    private static bool TryGetPluginVersion(string infoJson, string pluginName, out string version)
     {
+        version = "(unknown version)";
         using JsonDocument document = JsonDocument.Parse(infoJson);
         if (!document.RootElement.TryGetProperty("plugins", out JsonElement plugins) ||
             plugins.ValueKind != JsonValueKind.Array)
@@ -287,6 +289,8 @@ public class YouTubeMusicProvider(IAudioService audioService) : IMusicProvider
             if (plugin.TryGetProperty("name", out JsonElement name) &&
                 string.Equals(name.GetString(), pluginName, StringComparison.OrdinalIgnoreCase))
             {
+                if (plugin.TryGetProperty("version", out JsonElement value) && value.ValueKind == JsonValueKind.String)
+                    version = value.GetString() ?? version;
                 return true;
             }
         }
